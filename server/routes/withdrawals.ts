@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { db, generateRefCode, getSetting, runInTransaction } from '../db.js';
+import { execute, generateRefCode, getSetting, nowIso, queryAll, queryOne, runInTransaction } from '../db.js';
 import { requireUser } from '../auth.js';
 import { env } from '../env.js';
 import {
@@ -19,7 +19,7 @@ import {
 } from '../decimal.js';
 import { sendOtpEmail, sendWithdrawalStatusEmail } from '../email.js';
 import { decryptSecret } from '../security.js';
-import { consumeOtp, createAndStoreOtp } from './auth.js';
+import { createAndStoreOtp } from './auth.js';
 
 export const withdrawalsRouter = Router();
 
@@ -59,7 +59,7 @@ const bankUpiSchema = z.object({
   upiId: z.string().trim().max(80).optional().default(''),
 });
 
-withdrawalsRouter.post('/bank-upi', withdrawLimiter, (req, res) => {
+withdrawalsRouter.post('/bank-upi', withdrawLimiter, async (req, res) => {
   const parsed = bankUpiSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid withdrawal details.' });
@@ -80,7 +80,7 @@ withdrawalsRouter.post('/bank-upi', withdrawLimiter, (req, res) => {
     res.status(400).json({ error: 'Bank account numbers do not match. Please re-enter carefully.' });
     return;
   }
-  if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+  if (!/^[A-Z]{4}0[A-Z0-9]{6}$/i.test(cleanIfsc)) {
     res.status(400).json({ error: 'Enter a valid 11-character IFSC code (e.g. HDFC0001234).' });
     return;
   }
@@ -113,80 +113,93 @@ withdrawalsRouter.post('/bank-upi', withdrawLimiter, (req, res) => {
   const inrFee = usdtMicroToInrPaise(feeMicro, rateScaled);
   const inrPayable = inrGross - inrFee;
   const referenceCode = generateRefCode('WD');
+  const ts = nowIso();
 
   let withdrawalId = 0;
   try {
-    runInTransaction(() => {
-      const walletBefore = db.prepare('SELECT available_micro FROM wallets WHERE user_id = ?').get(req.user!.id) as
-        | { available_micro: number }
-        | undefined;
+    await runInTransaction(async (client) => {
+      const walletBefore = await queryOne<{ available_micro: string }>(
+        'SELECT available_micro::text FROM wallets WHERE user_id = $1 FOR UPDATE',
+        [req.user!.id],
+        client,
+      );
       if (!walletBefore || BigInt(walletBefore.available_micro) < amountMicro) {
         throw new Error('INSUFFICIENT_BALANCE');
       }
 
-      const debit = db.prepare(`
-        UPDATE wallets
-        SET available_micro = available_micro - ?,
-            pending_withdrawal_micro = pending_withdrawal_micro + ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        WHERE user_id = ? AND available_micro >= ?
-      `).run(amountMicro.toString(), amountMicro.toString(), req.user!.id, amountMicro.toString());
-      if (debit.changes !== 1) {
-        throw new Error('INSUFFICIENT_BALANCE');
-      }
+      const debit = await execute(
+        `UPDATE wallets
+         SET available_micro = available_micro - $1,
+             pending_withdrawal_micro = pending_withdrawal_micro + $1,
+             updated_at = $2
+         WHERE user_id = $3 AND available_micro >= $1`,
+        [amountMicro.toString(), ts, req.user!.id],
+        client,
+      );
+      if (debit.rowCount !== 1) throw new Error('INSUFFICIENT_BALANCE');
 
       const balanceBefore = BigInt(walletBefore.available_micro);
       const balanceAfter = balanceBefore - amountMicro;
 
-      const insertWd = db.prepare(`
-        INSERT INTO withdrawals (
+      const wdRow = await queryOne<{ id: number }>(
+        `INSERT INTO withdrawals (
           reference_code, user_id, category, amount_micro, fee_micro, net_amount_micro,
           rate_scaled_snapshot, inr_paise_gross, inr_paise_fee, inr_paise_payable,
-          account_holder_name, bank_account_number, ifsc_code, upi_id, status
-        ) VALUES (?, ?, 'bank_upi', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-      `).run(
-        referenceCode,
-        req.user!.id,
-        amountMicro.toString(),
-        feeMicro.toString(),
-        netMicro.toString(),
-        rateScaled.toString(),
-        inrGross.toString(),
-        inrFee.toString(),
-        inrPayable.toString(),
-        accountHolderName,
-        cleanAccount,
-        cleanIfsc,
-        upiId,
+          account_holder_name, bank_account_number, ifsc_code, upi_id, status, created_at, updated_at
+        ) VALUES ($1,$2,'bank_upi',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',$14,$14)
+        RETURNING id`,
+        [
+          referenceCode,
+          req.user!.id,
+          amountMicro.toString(),
+          feeMicro.toString(),
+          netMicro.toString(),
+          rateScaled.toString(),
+          inrGross.toString(),
+          inrFee.toString(),
+          inrPayable.toString(),
+          accountHolderName,
+          cleanAccount,
+          cleanIfsc,
+          upiId,
+          ts,
+        ],
+        client,
       );
-      withdrawalId = Number(insertWd.lastInsertRowid);
+      withdrawalId = wdRow!.id;
 
-      db.prepare(`
-        INSERT INTO wallet_transactions (
+      await execute(
+        `INSERT INTO wallet_transactions (
           reference_code, user_id, type, direction, amount_micro, inr_paise_snapshot, rate_scaled_snapshot,
-          balance_before_micro, balance_after_micro, status, entity_type, entity_id, idempotency_key, description, metadata_json
-        ) VALUES (?, ?, 'withdrawal_reserve', 'debit', ?, ?, ?, ?, ?, 'pending', 'withdrawal', ?, ?, ?, ?)
-      `).run(
-        generateRefCode('TX'),
-        req.user!.id,
-        amountMicro.toString(),
-        inrPayable.toString(),
-        rateScaled.toString(),
-        balanceBefore.toString(),
-        balanceAfter.toString(),
-        withdrawalId,
-        `withdrawal_reserve:${withdrawalId}`,
-        `Bank/UPI withdrawal request ${referenceCode}`,
-        JSON.stringify({ category: 'bank_upi', feeMicro: feeMicro.toString(), upiId: upiId || undefined, ifsc: cleanIfsc || undefined }),
+          balance_before_micro, balance_after_micro, status, entity_type, entity_id, idempotency_key, description, metadata_json, created_at
+        ) VALUES ($1,$2,'withdrawal_reserve','debit',$3,$4,$5,$6,$7,'pending','withdrawal',$8,$9,$10,$11,$12)`,
+        [
+          generateRefCode('TX'),
+          req.user!.id,
+          amountMicro.toString(),
+          inrPayable.toString(),
+          rateScaled.toString(),
+          balanceBefore.toString(),
+          balanceAfter.toString(),
+          withdrawalId,
+          `withdrawal_reserve:${withdrawalId}`,
+          `Bank/UPI withdrawal request ${referenceCode}`,
+          JSON.stringify({ category: 'bank_upi', feeMicro: feeMicro.toString(), upiId: upiId || undefined, ifsc: cleanIfsc }),
+          ts,
+        ],
+        client,
       );
 
-      db.prepare(`
-        INSERT INTO admin_notifications (type, title, message, entity_type, entity_id)
-        VALUES ('withdrawal_requested', ?, ?, 'withdrawal', ?)
-      `).run(
-        'New Bank/UPI Withdrawal Request',
-        `${req.user!.email} requested ${formatUsdt(amountMicro)} USDT (₹${formatInr(inrPayable)} payable).`,
-        withdrawalId,
+      await execute(
+        `INSERT INTO admin_notifications (type, title, message, entity_type, entity_id, created_at)
+         VALUES ('withdrawal_requested', $1, $2, 'withdrawal', $3, $4)`,
+        [
+          'New Bank/UPI Withdrawal Request',
+          `${req.user!.email} requested ${formatUsdt(amountMicro)} USDT (₹${formatInr(inrPayable)} payable).`,
+          withdrawalId,
+          ts,
+        ],
+        client,
       );
     });
   } catch (err) {
@@ -222,15 +235,9 @@ withdrawalsRouter.post('/bank-upi', withdrawLimiter, (req, res) => {
   });
 });
 
-withdrawalsRouter.get('/gift-cards/catalog', (_req, res) => {
+withdrawalsRouter.get('/gift-cards/catalog', async (_req, res) => {
   const { rateScaled, defaultGiftCardFeeBps } = getRateAndLimits();
-  const cards = db.prepare(`
-    SELECT id, slug, name, category, description, brand_color, brand_accent, logo_path,
-           denominations_inr_json, allow_custom_amount, min_custom_inr, max_custom_inr, fee_bps, sort_order
-    FROM gift_cards
-    WHERE is_active = 1
-    ORDER BY sort_order ASC, id ASC
-  `).all() as Array<{
+  const cards = await queryAll<{
     id: number;
     slug: string;
     name: string;
@@ -245,18 +252,24 @@ withdrawalsRouter.get('/gift-cards/catalog', (_req, res) => {
     max_custom_inr: number;
     fee_bps: number;
     sort_order: number;
-  }>;
+  }>(
+    `SELECT id, slug, name, category, description, brand_color, brand_accent, logo_path,
+            denominations_inr_json, allow_custom_amount, min_custom_inr, max_custom_inr, fee_bps, sort_order
+     FROM gift_cards
+     WHERE is_active = 1
+     ORDER BY sort_order ASC, id ASC`,
+  );
 
-  const stockRows = db.prepare(`
-    SELECT gift_card_id, denomination_inr, COUNT(*) AS available_count
-    FROM gift_card_inventory
-    WHERE status = 'available'
-    GROUP BY gift_card_id, denomination_inr
-  `).all() as Array<{ gift_card_id: number; denomination_inr: number; available_count: number }>;
+  const stockRows = await queryAll<{ gift_card_id: number; denomination_inr: number; available_count: string }>(
+    `SELECT gift_card_id, denomination_inr, COUNT(*)::text AS available_count
+     FROM gift_card_inventory
+     WHERE status = 'available'
+     GROUP BY gift_card_id, denomination_inr`,
+  );
 
   const stockMap = new Map<string, number>();
   for (const s of stockRows) {
-    stockMap.set(`${s.gift_card_id}:${s.denomination_inr}`, s.available_count);
+    stockMap.set(`${s.gift_card_id}:${s.denomination_inr}`, Number(s.available_count));
   }
 
   res.json({
@@ -264,7 +277,7 @@ withdrawalsRouter.get('/gift-cards/catalog', (_req, res) => {
     fulfillmentMode: env.giftCardProvider === 'manual' ? 'manual_inventory' : 'provider_api',
     fulfillmentNotice:
       env.giftCardProvider === 'manual'
-        ? 'Gift cards are fulfilled manually by our admin team from verified genuine inventory and delivered to your verified email address.'
+        ? 'Gift cards are fulfilled manually by our admin team from verified genuine inventory and shown right inside your Orders tab.'
         : 'Gift cards are fulfilled via the configured authorised provider API.',
     giftCards: cards.map((c) => {
       const denoms = (JSON.parse(c.denominations_inr_json || '[]') as number[]).map((d) => ({
@@ -303,78 +316,42 @@ withdrawalsRouter.post('/gift-cards/send-otp', otpLimiter, async (req, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid gift card OTP request.' });
     return;
   }
-
-  const card = db.prepare('SELECT id, name, denominations_inr_json, allow_custom_amount, min_custom_inr, max_custom_inr, fee_bps, is_active FROM gift_cards WHERE id = ?').get(parsed.data.giftCardId) as
-    | {
-        id: number;
-        name: string;
-        denominations_inr_json: string;
-        allow_custom_amount: number;
-        min_custom_inr: number;
-        max_custom_inr: number;
-        fee_bps: number;
-        is_active: number;
-      }
-    | undefined;
-
+  const card = await queryOne<{
+    id: number;
+    name: string;
+    denominations_inr_json: string;
+    allow_custom_amount: number;
+    min_custom_inr: number;
+    max_custom_inr: number;
+    is_active: number;
+  }>('SELECT id, name, denominations_inr_json, allow_custom_amount, min_custom_inr, max_custom_inr, is_active FROM gift_cards WHERE id = $1', [parsed.data.giftCardId]);
   if (!card || !card.is_active) {
     res.status(404).json({ error: 'Gift card is unavailable.' });
     return;
   }
-
-  const denoms = JSON.parse(card.denominations_inr_json || '[]') as number[];
-  const inPreset = denoms.includes(parsed.data.denominationInr);
-  const inCustom =
-    Boolean(card.allow_custom_amount) &&
-    parsed.data.denominationInr >= card.min_custom_inr &&
-    parsed.data.denominationInr <= card.max_custom_inr;
-
-  if (!inPreset && !inCustom) {
-    res.status(400).json({ error: 'Selected denomination is not supported for this gift card.' });
-    return;
-  }
-
   const recipientEmail = parsed.data.recipientEmail.toLowerCase();
-  const otpRes = createAndStoreOtp({
+  const otpRes = await createAndStoreOtp({
     purpose: 'gift_card_withdrawal',
     email: recipientEmail,
     userId: req.user!.id,
-    context: {
-      giftCardId: card.id,
-      denominationInr: parsed.data.denominationInr,
-      userId: req.user!.id,
-    },
+    context: { giftCardId: card.id, denominationInr: parsed.data.denominationInr, userId: req.user!.id },
   });
-
   if ('cooldownSeconds' in otpRes) {
-    res.status(429).json({
-      error: `Please wait ${otpRes.cooldownSeconds}s before requesting another OTP.`,
-      cooldownSeconds: otpRes.cooldownSeconds,
-    });
+    res.status(429).json({ error: `Please wait ${otpRes.cooldownSeconds}s before requesting another OTP.`, cooldownSeconds: otpRes.cooldownSeconds });
     return;
   }
-
   const mail = await sendOtpEmail({
     to: recipientEmail,
     purpose: 'gift_card_withdrawal',
     code: otpRes.code,
     expiresMinutes: 10,
-    contextLabel: `Confirm your ₹${parsed.data.denominationInr.toLocaleString('en-IN')} ${card.name} gift card withdrawal request.`,
+    contextLabel: `Confirm your ₹${parsed.data.denominationInr.toLocaleString('en-IN')} ${card.name} gift card order.`,
   });
-
   if (!mail.sent) {
-    res.status(mail.status === 'smtp_not_configured' ? 503 : 502).json({
-      error: mail.error || 'Could not send OTP email. Please try again.',
-      status: mail.status,
-    });
+    res.status(mail.status === 'smtp_not_configured' ? 503 : 502).json({ error: mail.error || 'Could not send OTP email.' });
     return;
   }
-
-  res.json({
-    message: `A 6-digit OTP has been sent to ${recipientEmail}.`,
-    expiresAt: otpRes.expiresAt,
-    cooldownSeconds: 60,
-  });
+  res.json({ message: `OTP sent to ${recipientEmail}.`, expiresAt: otpRes.expiresAt, cooldownSeconds: 60 });
 });
 
 const createGcOrderSchema = z.object({
@@ -383,28 +360,27 @@ const createGcOrderSchema = z.object({
   recipientEmail: z.string().trim().email('Enter a valid delivery email address'),
 });
 
-withdrawalsRouter.post('/gift-cards/order', withdrawLimiter, (req, res) => {
+withdrawalsRouter.post('/gift-cards/order', withdrawLimiter, async (req, res) => {
   const parsed = createGcOrderSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid gift card order.' });
     return;
   }
 
-  const card = db.prepare(`
-    SELECT id, name, denominations_inr_json, allow_custom_amount, min_custom_inr, max_custom_inr, fee_bps, is_active
-    FROM gift_cards WHERE id = ?
-  `).get(parsed.data.giftCardId) as
-    | {
-        id: number;
-        name: string;
-        denominations_inr_json: string;
-        allow_custom_amount: number;
-        min_custom_inr: number;
-        max_custom_inr: number;
-        fee_bps: number;
-        is_active: number;
-      }
-    | undefined;
+  const card = await queryOne<{
+    id: number;
+    name: string;
+    denominations_inr_json: string;
+    allow_custom_amount: number;
+    min_custom_inr: number;
+    max_custom_inr: number;
+    fee_bps: number;
+    is_active: number;
+  }>(
+    `SELECT id, name, denominations_inr_json, allow_custom_amount, min_custom_inr, max_custom_inr, fee_bps, is_active
+     FROM gift_cards WHERE id = $1`,
+    [parsed.data.giftCardId],
+  );
 
   if (!card || !card.is_active) {
     res.status(404).json({ error: 'Selected gift card is not available.' });
@@ -434,94 +410,111 @@ withdrawalsRouter.post('/gift-cards/order', withdrawLimiter, (req, res) => {
 
   const wdRef = generateRefCode('WD');
   const gcRef = generateRefCode('GC');
+  const ts = nowIso();
   let orderId = 0;
   let withdrawalId = 0;
 
   try {
-    runInTransaction(() => {
-      const walletBefore = db.prepare('SELECT available_micro FROM wallets WHERE user_id = ?').get(req.user!.id) as
-        | { available_micro: number }
-        | undefined;
+    await runInTransaction(async (client) => {
+      const walletBefore = await queryOne<{ available_micro: string }>(
+        'SELECT available_micro::text FROM wallets WHERE user_id = $1 FOR UPDATE',
+        [req.user!.id],
+        client,
+      );
       if (!walletBefore || BigInt(walletBefore.available_micro) < totalDebitMicro) {
         throw new Error('INSUFFICIENT_BALANCE');
       }
 
-      const debit = db.prepare(`
-        UPDATE wallets
-        SET available_micro = available_micro - ?,
-            pending_withdrawal_micro = pending_withdrawal_micro + ?,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        WHERE user_id = ? AND available_micro >= ?
-      `).run(totalDebitMicro.toString(), totalDebitMicro.toString(), req.user!.id, totalDebitMicro.toString());
-      if (debit.changes !== 1) {
-        throw new Error('INSUFFICIENT_BALANCE');
-      }
+      const debit = await execute(
+        `UPDATE wallets
+         SET available_micro = available_micro - $1,
+             pending_withdrawal_micro = pending_withdrawal_micro + $1,
+             updated_at = $2
+         WHERE user_id = $3 AND available_micro >= $1`,
+        [totalDebitMicro.toString(), ts, req.user!.id],
+        client,
+      );
+      if (debit.rowCount !== 1) throw new Error('INSUFFICIENT_BALANCE');
 
       const balanceBefore = BigInt(walletBefore.available_micro);
       const balanceAfter = balanceBefore - totalDebitMicro;
 
-      const wdInsert = db.prepare(`
-        INSERT INTO withdrawals (
+      const wdRow = await queryOne<{ id: number }>(
+        `INSERT INTO withdrawals (
           reference_code, user_id, category, amount_micro, fee_micro, net_amount_micro,
           rate_scaled_snapshot, inr_paise_gross, inr_paise_fee, inr_paise_payable,
-          account_holder_name, status
-        ) VALUES (?, ?, 'gift_card', ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-      `).run(
-        wdRef,
-        req.user!.id,
-        totalDebitMicro.toString(),
-        feeMicro.toString(),
-        baseUsdtMicro.toString(),
-        rateScaled.toString(),
-        inrGrossPaise.toString(),
-        inrFeePaise.toString(),
-        inrPayablePaise.toString(),
-        `${card.name} ₹${parsed.data.denominationInr}`,
+          account_holder_name, status, created_at, updated_at
+        ) VALUES ($1,$2,'gift_card',$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,$11)
+        RETURNING id`,
+        [
+          wdRef,
+          req.user!.id,
+          totalDebitMicro.toString(),
+          feeMicro.toString(),
+          baseUsdtMicro.toString(),
+          rateScaled.toString(),
+          inrGrossPaise.toString(),
+          inrFeePaise.toString(),
+          inrPayablePaise.toString(),
+          `${card.name} ₹${parsed.data.denominationInr}`,
+          ts,
+        ],
+        client,
       );
-      withdrawalId = Number(wdInsert.lastInsertRowid);
+      withdrawalId = wdRow!.id;
 
-      const gcInsert = db.prepare(`
-        INSERT INTO gift_card_orders (
+      const gcRow = await queryOne<{ id: number }>(
+        `INSERT INTO gift_card_orders (
           reference_code, withdrawal_id, user_id, gift_card_id, denomination_inr, quantity,
-          recipient_email, email_verified_via_otp, fulfillment_mode, status
-        ) VALUES (?, ?, ?, ?, ?, 1, ?, 0, ?, 'pending')
-      `).run(
-        gcRef,
-        withdrawalId,
-        req.user!.id,
-        card.id,
-        parsed.data.denominationInr,
-        recipientEmail,
-        env.giftCardProvider === 'manual' ? 'manual_inventory' : 'provider_api',
+          recipient_email, email_verified_via_otp, fulfillment_mode, status, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,1,$6,0,$7,'pending',$8,$8)
+        RETURNING id`,
+        [
+          gcRef,
+          withdrawalId,
+          req.user!.id,
+          card.id,
+          parsed.data.denominationInr,
+          recipientEmail,
+          env.giftCardProvider === 'manual' ? 'manual_inventory' : 'provider_api',
+          ts,
+        ],
+        client,
       );
-      orderId = Number(gcInsert.lastInsertRowid);
+      orderId = gcRow!.id;
 
-      db.prepare(`
-        INSERT INTO wallet_transactions (
+      await execute(
+        `INSERT INTO wallet_transactions (
           reference_code, user_id, type, direction, amount_micro, inr_paise_snapshot, rate_scaled_snapshot,
-          balance_before_micro, balance_after_micro, status, entity_type, entity_id, idempotency_key, description, metadata_json
-        ) VALUES (?, ?, 'gift_card_reserve', 'debit', ?, ?, ?, ?, ?, 'pending', 'gift_card_order', ?, ?, ?, ?)
-      `).run(
-        generateRefCode('TX'),
-        req.user!.id,
-        totalDebitMicro.toString(),
-        inrPayablePaise.toString(),
-        rateScaled.toString(),
-        balanceBefore.toString(),
-        balanceAfter.toString(),
-        orderId,
-        `gift_card_reserve:${orderId}`,
-        `${card.name} ₹${parsed.data.denominationInr} Gift Card Order (${gcRef})`,
-        JSON.stringify({ giftCard: card.name, denominationInr: parsed.data.denominationInr, recipientEmail }),
+          balance_before_micro, balance_after_micro, status, entity_type, entity_id, idempotency_key, description, metadata_json, created_at
+        ) VALUES ($1,$2,'gift_card_reserve','debit',$3,$4,$5,$6,$7,'pending','gift_card_order',$8,$9,$10,$11,$12)`,
+        [
+          generateRefCode('TX'),
+          req.user!.id,
+          totalDebitMicro.toString(),
+          inrPayablePaise.toString(),
+          rateScaled.toString(),
+          balanceBefore.toString(),
+          balanceAfter.toString(),
+          orderId,
+          `gift_card_reserve:${orderId}`,
+          `${card.name} ₹${parsed.data.denominationInr} Gift Card Order (${gcRef})`,
+          JSON.stringify({ giftCard: card.name, denominationInr: parsed.data.denominationInr, recipientEmail }),
+          ts,
+        ],
+        client,
       );
 
-      db.prepare(`
-        INSERT INTO admin_notifications (type, title, message, entity_type, entity_id)
-        VALUES ('gift_card_requested', ?, ?, 'gift_card_order', ?)
-      `).run(
-        'New Gift Card Order',
-        `${req.user!.email} ordered ${card.name} ₹${parsed.data.denominationInr} (${formatUsdt(totalDebitMicro)} USDT).`,
-        orderId,
+      await execute(
+        `INSERT INTO admin_notifications (type, title, message, entity_type, entity_id, created_at)
+         VALUES ('gift_card_requested', $1, $2, 'gift_card_order', $3, $4)`,
+        [
+          'New Gift Card Order',
+          `${req.user!.email} ordered ${card.name} ₹${parsed.data.denominationInr} (${formatUsdt(totalDebitMicro)} USDT).`,
+          orderId,
+          ts,
+        ],
+        client,
       );
     });
   } catch (err) {
@@ -542,7 +535,7 @@ withdrawalsRouter.post('/gift-cards/order', withdrawLimiter, (req, res) => {
   });
 
   res.status(201).json({
-    message: `Order ${gcRef} placed! Your ${card.name} voucher will be sent to ${recipientEmail} after review.`,
+    message: `Order ${gcRef} placed! Your ${card.name} voucher will appear in your Orders tab after review.`,
     order: {
       id: orderId,
       withdrawalId,
@@ -557,34 +550,18 @@ withdrawalsRouter.post('/gift-cards/order', withdrawLimiter, (req, res) => {
   });
 });
 
-withdrawalsRouter.get('/', (req, res) => {
-  const rows = db.prepare(`
-    SELECT w.id, w.reference_code, w.category, w.amount_micro, w.fee_micro, w.net_amount_micro,
-           w.rate_scaled_snapshot, w.inr_paise_gross, w.inr_paise_fee, w.inr_paise_payable,
-           w.account_holder_name, w.bank_account_number, w.ifsc_code, w.upi_id,
-           w.status, w.payment_reference, w.rejection_reason, w.processed_at, w.created_at,
-           gc.id AS gc_order_id, gc.reference_code AS gc_ref, gc.denomination_inr, gc.recipient_email,
-           gc.status AS gc_status, gc.fulfilled_at AS gc_fulfilled_at,
-           g.name AS gc_brand_name, g.brand_color AS gc_brand_color,
-           inv.code_encrypted AS gc_code_encrypted, inv.pin_encrypted AS gc_pin_encrypted, inv.expires_on AS gc_expires_on
-    FROM withdrawals w
-    LEFT JOIN gift_card_orders gc ON gc.withdrawal_id = w.id
-    LEFT JOIN gift_cards g ON g.id = gc.gift_card_id
-    LEFT JOIN gift_card_inventory inv ON inv.id = gc.inventory_id
-    WHERE w.user_id = ?
-    ORDER BY w.id DESC
-    LIMIT 100
-  `).all(req.user!.id) as Array<{
+withdrawalsRouter.get('/', async (req, res) => {
+  const rows = await queryAll<{
     id: number;
     reference_code: string;
     category: string;
-    amount_micro: number;
-    fee_micro: number;
-    net_amount_micro: number;
-    rate_scaled_snapshot: number;
-    inr_paise_gross: number;
-    inr_paise_fee: number;
-    inr_paise_payable: number;
+    amount_micro: string;
+    fee_micro: string;
+    net_amount_micro: string;
+    rate_scaled_snapshot: string;
+    inr_paise_gross: string;
+    inr_paise_fee: string;
+    inr_paise_payable: string;
     account_holder_name: string;
     bank_account_number: string;
     ifsc_code: string;
@@ -605,38 +582,48 @@ withdrawalsRouter.get('/', (req, res) => {
     gc_code_encrypted: string | null;
     gc_pin_encrypted: string | null;
     gc_expires_on: string | null;
-  }>;
+  }>(
+    `SELECT w.id, w.reference_code, w.category,
+            w.amount_micro::text, w.fee_micro::text, w.net_amount_micro::text,
+            w.rate_scaled_snapshot::text, w.inr_paise_gross::text, w.inr_paise_fee::text, w.inr_paise_payable::text,
+            w.account_holder_name, w.bank_account_number, w.ifsc_code, w.upi_id,
+            w.status, w.payment_reference, w.rejection_reason, w.processed_at, w.created_at,
+            gc.id AS gc_order_id, gc.reference_code AS gc_ref, gc.denomination_inr, gc.recipient_email,
+            gc.status AS gc_status, gc.fulfilled_at AS gc_fulfilled_at,
+            g.name AS gc_brand_name, g.brand_color AS gc_brand_color,
+            inv.code_encrypted AS gc_code_encrypted, inv.pin_encrypted AS gc_pin_encrypted, inv.expires_on AS gc_expires_on
+     FROM withdrawals w
+     LEFT JOIN gift_card_orders gc ON gc.withdrawal_id = w.id
+     LEFT JOIN gift_cards g ON g.id = gc.gift_card_id
+     LEFT JOIN gift_card_inventory inv ON inv.id = gc.inventory_id
+     WHERE w.user_id = $1
+     ORDER BY w.id DESC
+     LIMIT 100`,
+    [req.user!.id],
+  );
 
   res.json({
     withdrawals: rows.map((r) => {
       let voucherCode: string | null = null;
       let voucherPin: string | null = null;
       if (r.gc_status === 'completed' && r.gc_code_encrypted) {
-        try {
-          voucherCode = decryptSecret(r.gc_code_encrypted);
-        } catch {
-          voucherCode = null;
-        }
+        try { voucherCode = decryptSecret(r.gc_code_encrypted); } catch { voucherCode = null; }
         if (r.gc_pin_encrypted) {
-          try {
-            voucherPin = decryptSecret(r.gc_pin_encrypted);
-          } catch {
-            voucherPin = null;
-          }
+          try { voucherPin = decryptSecret(r.gc_pin_encrypted); } catch { voucherPin = null; }
         }
       }
       return {
         id: r.id,
         referenceCode: r.reference_code,
         category: r.category,
-        amountUsdt: usdtMicroToNumber(r.amount_micro),
-        amountUsdtFormatted: formatUsdt(r.amount_micro),
-        feeUsdt: usdtMicroToNumber(r.fee_micro),
-        netUsdt: usdtMicroToNumber(r.net_amount_micro),
-        rate: rateScaledToNumber(r.rate_scaled_snapshot),
-        inrGross: inrPaiseToNumber(r.inr_paise_gross),
-        inrFee: inrPaiseToNumber(r.inr_paise_fee),
-        inrPayable: inrPaiseToNumber(r.inr_paise_payable),
+        amountUsdt: usdtMicroToNumber(BigInt(r.amount_micro)),
+        amountUsdtFormatted: formatUsdt(BigInt(r.amount_micro)),
+        feeUsdt: usdtMicroToNumber(BigInt(r.fee_micro)),
+        netUsdt: usdtMicroToNumber(BigInt(r.net_amount_micro)),
+        rate: rateScaledToNumber(BigInt(r.rate_scaled_snapshot)),
+        inrGross: inrPaiseToNumber(BigInt(r.inr_paise_gross)),
+        inrFee: inrPaiseToNumber(BigInt(r.inr_paise_fee)),
+        inrPayable: inrPaiseToNumber(BigInt(r.inr_paise_payable)),
         accountHolderName: r.account_holder_name,
         bankAccountNumber: r.bank_account_number ? `••••${r.bank_account_number.slice(-4)}` : '',
         ifscCode: r.ifsc_code,

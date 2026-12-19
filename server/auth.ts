@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
-import { db } from './db.js';
+import { execute, nowIso, queryOne } from './db.js';
 import { env } from './env.js';
 import { generateToken, getClientIp, sha256Hex } from './security.js';
 
@@ -50,12 +50,12 @@ function cookieOptions(maxAgeMs: number) {
   };
 }
 
-export function createSession(
+export async function createSession(
   res: Response,
   req: Request,
   actorType: 'user' | 'admin',
   actorId: number,
-): void {
+): Promise<void> {
   const rawToken = generateToken(32);
   const tokenHash = sha256Hex(rawToken);
   const maxAgeMs =
@@ -64,26 +64,28 @@ export function createSession(
       : USER_SESSION_DAYS * 24 * 60 * 60 * 1000;
   const expiresAt = new Date(Date.now() + maxAgeMs).toISOString();
 
-  db.prepare(`
-    INSERT INTO sessions (token_hash, actor_type, actor_id, ip_address, user_agent, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
-    tokenHash,
-    actorType,
-    actorId,
-    getClientIp(req),
-    (req.headers['user-agent'] || '').slice(0, 255),
-    expiresAt,
+  await execute(
+    `INSERT INTO sessions (token_hash, actor_type, actor_id, ip_address, user_agent, expires_at, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      tokenHash,
+      actorType,
+      actorId,
+      getClientIp(req),
+      (req.headers['user-agent'] || '').slice(0, 255),
+      expiresAt,
+      nowIso(),
+    ],
   );
 
   res.cookie(actorType === 'admin' ? ADMIN_COOKIE : USER_COOKIE, rawToken, cookieOptions(maxAgeMs));
 }
 
-export function clearSession(res: Response, req: Request, actorType: 'user' | 'admin'): void {
+export async function clearSession(res: Response, req: Request, actorType: 'user' | 'admin'): Promise<void> {
   const cookieName = actorType === 'admin' ? ADMIN_COOKIE : USER_COOKIE;
   const rawToken = req.cookies?.[cookieName];
   if (typeof rawToken === 'string' && rawToken.length > 0) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ? AND actor_type = ?').run(sha256Hex(rawToken), actorType);
+    await execute('DELETE FROM sessions WHERE token_hash = $1 AND actor_type = $2', [sha256Hex(rawToken), actorType]);
   }
   res.clearCookie(cookieName, {
     httpOnly: true,
@@ -93,101 +95,107 @@ export function clearSession(res: Response, req: Request, actorType: 'user' | 'a
   });
 }
 
-export function revokeAllUserSessions(userId: number): void {
-  db.prepare("DELETE FROM sessions WHERE actor_type = 'user' AND actor_id = ?").run(userId);
+export async function revokeAllUserSessions(userId: number): Promise<void> {
+  await execute("DELETE FROM sessions WHERE actor_type = 'user' AND actor_id = $1", [userId]);
 }
 
-export function purgeExpiredSessions(): void {
-  db.prepare("DELETE FROM sessions WHERE expires_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now')").run();
+export async function purgeExpiredSessions(): Promise<void> {
+  await execute('DELETE FROM sessions WHERE expires_at < $1', [nowIso()]);
 }
 
-export function requireUser(req: Request, res: Response, next: NextFunction): void {
-  const rawToken = req.cookies?.[USER_COOKIE];
-  if (typeof rawToken !== 'string' || rawToken.length < 20) {
-    res.status(401).json({ error: 'Authentication required. Please log in.' });
-    return;
+export async function requireUser(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rawToken = req.cookies?.[USER_COOKIE];
+    if (typeof rawToken !== 'string' || rawToken.length < 20) {
+      res.status(401).json({ error: 'Authentication required. Please log in.' });
+      return;
+    }
+
+    const tokenHash = sha256Hex(rawToken);
+    const row = await queryOne<AuthUser & { expires_at: string }>(
+      `SELECT u.id, u.public_id, u.email, u.full_name, u.phone, u.invite_code, u.email_verified, u.status, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.actor_id
+       WHERE s.token_hash = $1 AND s.actor_type = 'user'`,
+      [tokenHash],
+    );
+
+    if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+      res.clearCookie(USER_COOKIE, { path: '/' });
+      res.status(401).json({ error: 'Session expired. Please log in again.' });
+      return;
+    }
+
+    if (row.status !== 'active') {
+      await execute('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+      res.clearCookie(USER_COOKIE, { path: '/' });
+      res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
+      return;
+    }
+
+    req.user = {
+      id: row.id,
+      public_id: row.public_id,
+      email: row.email,
+      full_name: row.full_name,
+      phone: row.phone,
+      invite_code: row.invite_code,
+      email_verified: row.email_verified,
+      status: row.status,
+      created_at: row.created_at,
+    };
+    req.sessionTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    next(err);
   }
-
-  const tokenHash = sha256Hex(rawToken);
-  const row = db.prepare(`
-    SELECT u.id, u.public_id, u.email, u.full_name, u.phone, u.invite_code, u.email_verified, u.status, u.created_at, s.expires_at
-    FROM sessions s
-    JOIN users u ON u.id = s.actor_id
-    WHERE s.token_hash = ? AND s.actor_type = 'user'
-  `).get(tokenHash) as (AuthUser & { expires_at: string }) | undefined;
-
-  if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
-    res.clearCookie(USER_COOKIE, { path: '/' });
-    res.status(401).json({ error: 'Session expired. Please log in again.' });
-    return;
-  }
-
-  if (row.status !== 'active') {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
-    res.clearCookie(USER_COOKIE, { path: '/' });
-    res.status(403).json({ error: 'Your account has been suspended. Please contact support.' });
-    return;
-  }
-
-  req.user = {
-    id: row.id,
-    public_id: row.public_id,
-    email: row.email,
-    full_name: row.full_name,
-    phone: row.phone,
-    invite_code: row.invite_code,
-    email_verified: row.email_verified,
-    status: row.status,
-    created_at: row.created_at,
-  };
-  req.sessionTokenHash = tokenHash;
-  next();
 }
 
-export function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const rawToken = req.cookies?.[ADMIN_COOKIE];
-  if (typeof rawToken !== 'string' || rawToken.length < 20) {
-    res.status(401).json({ error: 'Admin authentication required.' });
-    return;
+export async function requireAdmin(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const rawToken = req.cookies?.[ADMIN_COOKIE];
+    if (typeof rawToken !== 'string' || rawToken.length < 20) {
+      res.status(401).json({ error: 'Admin authentication required.' });
+      return;
+    }
+
+    const tokenHash = sha256Hex(rawToken);
+    const row = await queryOne<AuthAdmin & { expires_at: string }>(
+      `SELECT a.id, a.email, a.full_name, a.role, a.status, a.created_at, s.expires_at
+       FROM sessions s
+       JOIN admin_users a ON a.id = s.actor_id
+       WHERE s.token_hash = $1 AND s.actor_type = 'admin'`,
+      [tokenHash],
+    );
+
+    if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+      res.clearCookie(ADMIN_COOKIE, { path: '/' });
+      res.status(401).json({ error: 'Admin session expired. Please sign in again.' });
+      return;
+    }
+
+    if (row.status !== 'active') {
+      await execute('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+      res.clearCookie(ADMIN_COOKIE, { path: '/' });
+      res.status(403).json({ error: 'Admin account is suspended.' });
+      return;
+    }
+
+    req.admin = {
+      id: row.id,
+      email: row.email,
+      full_name: row.full_name,
+      role: row.role,
+      status: row.status,
+      created_at: row.created_at,
+    };
+    req.sessionTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    next(err);
   }
-
-  const tokenHash = sha256Hex(rawToken);
-  const row = db.prepare(`
-    SELECT a.id, a.email, a.full_name, a.role, a.status, a.created_at, s.expires_at
-    FROM sessions s
-    JOIN admin_users a ON a.id = s.actor_id
-    WHERE s.token_hash = ? AND s.actor_type = 'admin'
-  `).get(tokenHash) as (AuthAdmin & { expires_at: string }) | undefined;
-
-  if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
-    res.clearCookie(ADMIN_COOKIE, { path: '/' });
-    res.status(401).json({ error: 'Admin session expired. Please sign in again.' });
-    return;
-  }
-
-  if (row.status !== 'active') {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
-    res.clearCookie(ADMIN_COOKIE, { path: '/' });
-    res.status(403).json({ error: 'Admin account is suspended.' });
-    return;
-  }
-
-  req.admin = {
-    id: row.id,
-    email: row.email,
-    full_name: row.full_name,
-    role: row.role,
-    status: row.status,
-    created_at: row.created_at,
-  };
-  req.sessionTokenHash = tokenHash;
-  next();
 }
 
-/**
- * CSRF protection for state-changing API requests.
- * Requires either our custom header (blocks cross-site simple form POSTs) and checks Origin when present.
- */
 export function csrfProtection(req: Request, res: Response, next: NextFunction): void {
   const safeMethods = ['GET', 'HEAD', 'OPTIONS'];
   if (safeMethods.includes(req.method)) {

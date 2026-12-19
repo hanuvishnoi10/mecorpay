@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { db, generateRefCode, runInTransaction } from '../db.js';
+import { execute, generateRefCode, nowIso, queryOne, runInTransaction } from '../db.js';
+import type { DbClient } from '../db.js';
 import { clearSession, createSession, requireUser, revokeAllUserSessions } from '../auth.js';
 import { isSmtpConfigured, sendLoginSecurityAlertEmail, sendOtpEmail } from '../email.js';
 import {
@@ -35,18 +36,19 @@ const otpLimiter = rateLimit({
 const OTP_EXPIRY_MINUTES = 10;
 const RESEND_COOLDOWN_SECONDS = 60;
 
-function createAndStoreOtp(params: {
+export async function createAndStoreOtp(params: {
   purpose: 'email_verify' | 'password_reset' | 'gift_card_withdrawal';
   email: string;
   userId?: number | null;
   context?: Record<string, unknown>;
-}): { code: string; expiresAt: string } | { cooldownSeconds: number } {
+}): Promise<{ code: string; expiresAt: string } | { cooldownSeconds: number }> {
   const email = params.email.trim().toLowerCase();
-  const latest = db.prepare(`
-    SELECT resend_available_at FROM email_otps
-    WHERE purpose = ? AND email = ? AND used_at IS NULL
-    ORDER BY id DESC LIMIT 1
-  `).get(params.purpose, email) as { resend_available_at: string } | undefined;
+  const latest = await queryOne<{ resend_available_at: string }>(
+    `SELECT resend_available_at FROM email_otps
+     WHERE purpose = $1 AND LOWER(email) = LOWER($2) AND used_at IS NULL
+     ORDER BY id DESC LIMIT 1`,
+    [params.purpose, email],
+  );
 
   if (latest) {
     const remainingMs = new Date(latest.resend_available_at).getTime() - Date.now();
@@ -55,86 +57,93 @@ function createAndStoreOtp(params: {
     }
   }
 
-  // Invalidate previous active OTPs for same purpose + email
-  db.prepare(`
-    UPDATE email_otps SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE purpose = ? AND email = ? AND used_at IS NULL
-  `).run(params.purpose, email);
+  const ts = nowIso();
+  await execute(
+    `UPDATE email_otps SET used_at = $1
+     WHERE purpose = $2 AND LOWER(email) = LOWER($3) AND used_at IS NULL`,
+    [ts, params.purpose, email],
+  );
 
   const code = generateOtpCode(6);
   const now = Date.now();
   const expiresAt = new Date(now + OTP_EXPIRY_MINUTES * 60_000).toISOString();
   const resendAt = new Date(now + RESEND_COOLDOWN_SECONDS * 1000).toISOString();
 
-  db.prepare(`
-    INSERT INTO email_otps (purpose, email, user_id, otp_hash, context_json, expires_at, resend_available_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    params.purpose,
-    email,
-    params.userId ?? null,
-    hashOtp(params.purpose, email, code),
-    params.context ? JSON.stringify(params.context) : null,
-    expiresAt,
-    resendAt,
+  await execute(
+    `INSERT INTO email_otps (purpose, email, user_id, otp_hash, context_json, expires_at, resend_available_at, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      params.purpose,
+      email,
+      params.userId ?? null,
+      hashOtp(params.purpose, email, code),
+      params.context ? JSON.stringify(params.context) : null,
+      expiresAt,
+      resendAt,
+      ts,
+    ],
   );
 
   return { code, expiresAt };
 }
 
-export function consumeOtp(params: {
-  purpose: 'email_verify' | 'password_reset' | 'gift_card_withdrawal';
-  email: string;
-  code: string;
-}): { ok: true; context: Record<string, unknown> | null; otpId: number } | { ok: false; error: string } {
+export async function consumeOtp(
+  params: {
+    purpose: 'email_verify' | 'password_reset' | 'gift_card_withdrawal';
+    email: string;
+    code: string;
+  },
+  client?: DbClient,
+): Promise<{ ok: true; context: Record<string, unknown> | null; otpId: number } | { ok: false; error: string }> {
   const email = params.email.trim().toLowerCase();
-  const row = db.prepare(`
-    SELECT id, otp_hash, context_json, attempts, max_attempts, expires_at, used_at
-    FROM email_otps
-    WHERE purpose = ? AND email = ? AND used_at IS NULL
-    ORDER BY id DESC LIMIT 1
-  `).get(params.purpose, email) as
-    | {
-        id: number;
-        otp_hash: string;
-        context_json: string | null;
-        attempts: number;
-        max_attempts: number;
-        expires_at: string;
-        used_at: string | null;
-      }
-    | undefined;
+  const row = await queryOne<{
+    id: number;
+    otp_hash: string;
+    context_json: string | null;
+    attempts: number;
+    max_attempts: number;
+    expires_at: string;
+    used_at: string | null;
+  }>(
+    `SELECT id, otp_hash, context_json, attempts, max_attempts, expires_at, used_at
+     FROM email_otps
+     WHERE purpose = $1 AND LOWER(email) = LOWER($2) AND used_at IS NULL
+     ORDER BY id DESC LIMIT 1`,
+    [params.purpose, email],
+    client,
+  );
 
   if (!row) {
     return { ok: false, error: 'No active verification code found. Please request a new OTP.' };
   }
 
+  const ts = nowIso();
   if (new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare("UPDATE email_otps SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").run(row.id);
+    await execute('UPDATE email_otps SET used_at = $1 WHERE id = $2', [ts, row.id], client);
     return { ok: false, error: 'Verification code expired. Please request a new OTP.' };
   }
 
   if (row.attempts >= row.max_attempts) {
-    db.prepare("UPDATE email_otps SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").run(row.id);
+    await execute('UPDATE email_otps SET used_at = $1 WHERE id = $2', [ts, row.id], client);
     return { ok: false, error: 'Maximum verification attempts exceeded. Please request a new OTP.' };
   }
 
   const valid = verifyOtpHash(params.purpose, email, params.code.trim(), row.otp_hash);
   if (!valid) {
     const nextAttempts = row.attempts + 1;
-    db.prepare('UPDATE email_otps SET attempts = ? WHERE id = ?').run(nextAttempts, row.id);
+    await execute('UPDATE email_otps SET attempts = $1 WHERE id = $2', [nextAttempts, row.id], client);
     const remaining = Math.max(0, row.max_attempts - nextAttempts);
     return {
       ok: false,
-      error: remaining > 0 ? `Invalid verification code. ${remaining} attempt(s) remaining.` : 'Too many invalid attempts. Please request a new OTP.',
+      error:
+        remaining > 0
+          ? `Invalid verification code. ${remaining} attempt(s) remaining.`
+          : 'Too many invalid attempts. Please request a new OTP.',
     };
   }
 
-  const res = db.prepare(`
-    UPDATE email_otps SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE id = ? AND used_at IS NULL
-  `).run(row.id);
-  if (res.changes !== 1) {
+  const res = await execute('UPDATE email_otps SET used_at = $1 WHERE id = $2 AND used_at IS NULL', [ts, row.id], client);
+  if (res.rowCount !== 1) {
     return { ok: false, error: 'Verification code has already been used.' };
   }
 
@@ -165,7 +174,7 @@ authRouter.post('/register', authLimiter, async (req, res) => {
   }
 
   const email = parsed.data.email.toLowerCase();
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const existing = await queryOne('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [email]);
   if (existing) {
     res.status(409).json({ error: 'An account with this email already exists.' });
     return;
@@ -174,23 +183,35 @@ authRouter.post('/register', authLimiter, async (req, res) => {
   const passwordHash = hashPassword(parsed.data.password);
   const publicId = generateRefCode('USR');
   const inviteCode = generateInviteCode();
+  const ts = nowIso();
 
-  let userId = 0;
-  runInTransaction(() => {
-    const result = db.prepare(`
-      INSERT INTO users (public_id, email, full_name, phone, password_hash, invite_code, email_verified, status)
-      VALUES (?, ?, ?, ?, ?, ?, 1, 'active')
-    `).run(publicId, email, parsed.data.fullName, parsed.data.phone || '', passwordHash, inviteCode);
-    userId = Number(result.lastInsertRowid);
-    db.prepare('INSERT INTO wallets (user_id) VALUES (?)').run(userId);
+  const user = await runInTransaction(async (client) => {
+    const inserted = await queryOne<{
+      id: number;
+      public_id: string;
+      email: string;
+      full_name: string;
+      phone: string;
+      invite_code: string;
+      email_verified: number;
+      status: string;
+      created_at: string;
+    }>(
+      `INSERT INTO users (public_id, email, full_name, phone, password_hash, invite_code, email_verified, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, 'active', $7, $7)
+       RETURNING id, public_id, email, full_name, phone, invite_code, email_verified, status, created_at`,
+      [publicId, email, parsed.data.fullName, parsed.data.phone || '', passwordHash, inviteCode, ts],
+      client,
+    );
+    await execute(
+      'INSERT INTO wallets (user_id, updated_at) VALUES ($1, $2)',
+      [inserted!.id, ts],
+      client,
+    );
+    return inserted!;
   });
 
-  createSession(res, req, 'user', userId);
-
-  const user = db.prepare(`
-    SELECT id, public_id, email, full_name, phone, invite_code, email_verified, status, created_at
-    FROM users WHERE id = ?
-  `).get(userId);
+  await createSession(res, req, 'user', user.id);
 
   res.status(201).json({
     user,
@@ -211,23 +232,22 @@ authRouter.post('/login', authLimiter, async (req, res) => {
   }
 
   const email = parsed.data.email.toLowerCase();
-  const user = db.prepare(`
-    SELECT id, public_id, email, full_name, phone, password_hash, invite_code, email_verified, status, created_at
-    FROM users WHERE email = ?
-  `).get(email) as
-    | {
-        id: number;
-        public_id: string;
-        email: string;
-        full_name: string;
-        phone: string;
-        password_hash: string;
-        invite_code: string;
-        email_verified: number;
-        status: 'active' | 'suspended';
-        created_at: string;
-      }
-    | undefined;
+  const user = await queryOne<{
+    id: number;
+    public_id: string;
+    email: string;
+    full_name: string;
+    phone: string;
+    password_hash: string;
+    invite_code: string;
+    email_verified: number;
+    status: 'active' | 'suspended';
+    created_at: string;
+  }>(
+    `SELECT id, public_id, email, full_name, phone, password_hash, invite_code, email_verified, status, created_at
+     FROM users WHERE LOWER(email) = LOWER($1)`,
+    [email],
+  );
 
   if (!user || !verifyPassword(parsed.data.password, user.password_hash)) {
     res.status(401).json({ error: 'Invalid email or password.' });
@@ -239,10 +259,9 @@ authRouter.post('/login', authLimiter, async (req, res) => {
     return;
   }
 
-  db.prepare("UPDATE users SET last_login_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?").run(user.id);
-  createSession(res, req, 'user', user.id);
+  await execute('UPDATE users SET last_login_at = $1 WHERE id = $2', [nowIso(), user.id]);
+  await createSession(res, req, 'user', user.id);
 
-  // Fire login security alert asynchronously without blocking login
   void sendLoginSecurityAlertEmail({
     to: user.email,
     ipAddress: getClientIp(req),
@@ -264,72 +283,13 @@ authRouter.post('/login', authLimiter, async (req, res) => {
   });
 });
 
-authRouter.post('/logout', (req, res) => {
-  clearSession(res, req, 'user');
+authRouter.post('/logout', async (req, res) => {
+  await clearSession(res, req, 'user');
   res.json({ ok: true });
 });
 
 authRouter.get('/me', requireUser, (req, res) => {
   res.json({ user: req.user, smtpConfigured: isSmtpConfigured() });
-});
-
-authRouter.post('/send-verification-otp', requireUser, otpLimiter, async (req, res) => {
-  if (req.user!.email_verified) {
-    res.json({ message: 'Your email is already verified.', alreadyVerified: true });
-    return;
-  }
-
-  const otpRes = createAndStoreOtp({ purpose: 'email_verify', email: req.user!.email, userId: req.user!.id });
-  if ('cooldownSeconds' in otpRes) {
-    res.status(429).json({
-      error: `Please wait ${otpRes.cooldownSeconds}s before requesting another code.`,
-      cooldownSeconds: otpRes.cooldownSeconds,
-    });
-    return;
-  }
-
-  const mail = await sendOtpEmail({
-    to: req.user!.email,
-    purpose: 'email_verify',
-    code: otpRes.code,
-    expiresMinutes: OTP_EXPIRY_MINUTES,
-    contextLabel: 'Use this code to verify your MecorPay email address.',
-  });
-
-  if (!mail.sent) {
-    res.status(mail.status === 'smtp_not_configured' ? 503 : 502).json({
-      error: mail.error || 'Could not send verification email.',
-      status: mail.status,
-    });
-    return;
-  }
-
-  res.json({ message: 'Verification code sent to your email.', expiresAt: otpRes.expiresAt, cooldownSeconds: RESEND_COOLDOWN_SECONDS });
-});
-
-authRouter.post('/verify-email', requireUser, authLimiter, (req, res) => {
-  const schema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit verification code') });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid code.' });
-    return;
-  }
-
-  const result = consumeOtp({ purpose: 'email_verify', email: req.user!.email, code: parsed.data.code });
-  if (!result.ok) {
-    res.status(400).json({ error: result.error });
-    return;
-  }
-
-  db.prepare(`
-    UPDATE users
-    SET email_verified = 1,
-        email_verified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE id = ?
-  `).run(req.user!.id);
-
-  res.json({ message: 'Email verified successfully.', emailVerified: true });
 });
 
 authRouter.post('/forgot-password', otpLimiter, async (req, res) => {
@@ -341,18 +301,18 @@ authRouter.post('/forgot-password', otpLimiter, async (req, res) => {
   }
 
   const email = parsed.data.email.toLowerCase();
-  const user = db.prepare('SELECT id, email, status FROM users WHERE email = ?').get(email) as
-    | { id: number; email: string; status: string }
-    | undefined;
+  const user = await queryOne<{ id: number; email: string; status: string }>(
+    'SELECT id, email, status FROM users WHERE LOWER(email) = LOWER($1)',
+    [email],
+  );
 
-  // Always respond generically to prevent account enumeration
   const genericMsg = 'If an account exists for that email, a 6-digit password reset code has been sent.';
   if (!user || user.status !== 'active') {
     res.json({ message: genericMsg });
     return;
   }
 
-  const otpRes = createAndStoreOtp({ purpose: 'password_reset', email, userId: user.id });
+  const otpRes = await createAndStoreOtp({ purpose: 'password_reset', email, userId: user.id });
   if ('cooldownSeconds' in otpRes) {
     res.status(429).json({
       error: `Please wait ${otpRes.cooldownSeconds}s before requesting another code.`,
@@ -377,7 +337,7 @@ authRouter.post('/forgot-password', otpLimiter, async (req, res) => {
   res.json({ message: genericMsg, cooldownSeconds: RESEND_COOLDOWN_SECONDS });
 });
 
-authRouter.post('/reset-password', authLimiter, (req, res) => {
+authRouter.post('/reset-password', authLimiter, async (req, res) => {
   const schema = z.object({
     email: z.string().trim().email(),
     code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit reset code'),
@@ -395,31 +355,32 @@ authRouter.post('/reset-password', authLimiter, (req, res) => {
   }
 
   const email = parsed.data.email.toLowerCase();
-  const user = db.prepare('SELECT id FROM users WHERE email = ?').get(email) as { id: number } | undefined;
+  const user = await queryOne<{ id: number }>('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [email]);
   if (!user) {
     res.status(400).json({ error: 'Invalid or expired reset code.' });
     return;
   }
 
-  const otpCheck = consumeOtp({ purpose: 'password_reset', email, code: parsed.data.code });
+  const otpCheck = await consumeOtp({ purpose: 'password_reset', email, code: parsed.data.code });
   if (!otpCheck.ok) {
     res.status(400).json({ error: otpCheck.error });
     return;
   }
 
-  runInTransaction(() => {
-    db.prepare(`
-      UPDATE users SET password_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-      WHERE id = ?
-    `).run(hashPassword(parsed.data.newPassword), user.id);
-    revokeAllUserSessions(user.id);
+  await runInTransaction(async (client) => {
+    await execute(
+      'UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3',
+      [hashPassword(parsed.data.newPassword), nowIso(), user.id],
+      client,
+    );
+    await execute("DELETE FROM sessions WHERE actor_type = 'user' AND actor_id = $1", [user.id], client);
   });
 
-  clearSession(res, req, 'user');
+  await clearSession(res, req, 'user');
   res.json({ message: 'Password reset successful. Please log in with your new password.' });
 });
 
-authRouter.patch('/profile', requireUser, (req, res) => {
+authRouter.patch('/profile', requireUser, async (req, res) => {
   const schema = z.object({
     fullName: z.string().trim().min(2).max(80),
     phone: z.string().trim().max(24).optional().default(''),
@@ -430,19 +391,20 @@ authRouter.patch('/profile', requireUser, (req, res) => {
     return;
   }
 
-  db.prepare(`
-    UPDATE users SET full_name = ?, phone = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE id = ?
-  `).run(parsed.data.fullName, parsed.data.phone || '', req.user!.id);
+  await execute(
+    'UPDATE users SET full_name = $1, phone = $2, updated_at = $3 WHERE id = $4',
+    [parsed.data.fullName, parsed.data.phone || '', nowIso(), req.user!.id],
+  );
 
-  const updated = db.prepare(`
-    SELECT id, public_id, email, full_name, phone, invite_code, email_verified, status, created_at
-    FROM users WHERE id = ?
-  `).get(req.user!.id);
+  const updated = await queryOne(
+    `SELECT id, public_id, email, full_name, phone, invite_code, email_verified, status, created_at
+     FROM users WHERE id = $1`,
+    [req.user!.id],
+  );
   res.json({ user: updated });
 });
 
-authRouter.post('/change-password', requireUser, authLimiter, (req, res) => {
+authRouter.post('/change-password', requireUser, authLimiter, async (req, res) => {
   const schema = z.object({
     currentPassword: z.string().min(1),
     newPassword: z
@@ -458,24 +420,23 @@ authRouter.post('/change-password', requireUser, authLimiter, (req, res) => {
     return;
   }
 
-  const row = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(req.user!.id) as { password_hash: string };
-  if (!verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+  const row = await queryOne<{ password_hash: string }>('SELECT password_hash FROM users WHERE id = $1', [req.user!.id]);
+  if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
     res.status(400).json({ error: 'Current password is incorrect.' });
     return;
   }
 
-  db.prepare(`
-    UPDATE users SET password_hash = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE id = ?
-  `).run(hashPassword(parsed.data.newPassword), req.user!.id);
+  await execute(
+    'UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3',
+    [hashPassword(parsed.data.newPassword), nowIso(), req.user!.id],
+  );
 
-  // Keep current session, revoke others
-  db.prepare("DELETE FROM sessions WHERE actor_type = 'user' AND actor_id = ? AND token_hash != ?").run(
-    req.user!.id,
-    req.sessionTokenHash || '',
+  await execute(
+    "DELETE FROM sessions WHERE actor_type = 'user' AND actor_id = $1 AND token_hash != $2",
+    [req.user!.id, req.sessionTokenHash || ''],
   );
 
   res.json({ message: 'Password updated successfully.' });
 });
 
-export { createAndStoreOtp };
+export { revokeAllUserSessions };

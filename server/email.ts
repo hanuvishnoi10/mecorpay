@@ -1,5 +1,5 @@
 import nodemailer from 'nodemailer';
-import { db, getSetting } from './db.js';
+import { execute, getSetting, nowIso } from './db.js';
 import { env } from './env.js';
 import { decryptSecret } from './security.js';
 
@@ -102,10 +102,11 @@ export async function sendEmail(params: {
   const cfg = getEffectiveSmtpConfig();
 
   if (!cfg.host) {
-    db.prepare(`
-      INSERT INTO email_logs (recipient_email, template_name, subject, status, error_message)
-      VALUES (?, ?, ?, 'smtp_not_configured', 'SMTP_HOST is not configured')
-    `).run(params.to, params.templateName, params.subject);
+    await execute(
+      `INSERT INTO email_logs (recipient_email, template_name, subject, status, error_message, created_at)
+       VALUES ($1, $2, $3, 'smtp_not_configured', 'SMTP_HOST is not configured', $4)`,
+      [params.to, params.templateName, params.subject, nowIso()],
+    );
     return {
       sent: false,
       status: 'smtp_not_configured',
@@ -132,17 +133,19 @@ export async function sendEmail(params: {
       text: params.text,
     });
 
-    db.prepare(`
-      INSERT INTO email_logs (recipient_email, template_name, subject, status)
-      VALUES (?, ?, ?, 'sent')
-    `).run(params.to, params.templateName, params.subject);
+    await execute(
+      `INSERT INTO email_logs (recipient_email, template_name, subject, status, created_at)
+       VALUES ($1, $2, $3, 'sent', $4)`,
+      [params.to, params.templateName, params.subject, nowIso()],
+    );
     return { sent: true, status: 'sent' };
   } catch (err) {
     const message = err instanceof Error ? err.message.slice(0, 300) : 'SMTP delivery error';
-    db.prepare(`
-      INSERT INTO email_logs (recipient_email, template_name, subject, status, error_message)
-      VALUES (?, ?, ?, 'failed', ?)
-    `).run(params.to, params.templateName, params.subject, message);
+    await execute(
+      `INSERT INTO email_logs (recipient_email, template_name, subject, status, error_message, created_at)
+       VALUES ($1, $2, $3, 'failed', $4, $5)`,
+      [params.to, params.templateName, params.subject, message, nowIso()],
+    );
     return { sent: false, status: 'failed', error: message };
   }
 }

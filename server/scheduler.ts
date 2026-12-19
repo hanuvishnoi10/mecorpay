@@ -1,89 +1,87 @@
-import { db, runInTransaction } from './db.js';
+import { execute, nowIso, queryAll, runInTransaction } from './db.js';
 import { purgeExpiredSessions } from './auth.js';
 import { formatUsdt } from './decimal.js';
 
-/**
- * Automatically monitors pending deposits whose 2-hour review deadline has expired.
- * - NEVER auto-approves any deposit!
- * - Transitions overdue deposits to 'requires_attention'.
- * - Creates an admin notification so admins immediately see overdue reviews.
- */
-export function scanOverdueDeposits(): number {
-  const nowIso = new Date().toISOString();
+export async function scanOverdueDeposits(): Promise<number> {
+  const ts = nowIso();
   let updatedCount = 0;
 
-  runInTransaction(() => {
-    const overdue = db.prepare(`
-      SELECT id, reference_code, amount_micro, network, user_id
-      FROM deposits
-      WHERE status IN ('pending_review', 'under_verification')
-        AND review_deadline_at <= ?
-    `).all(nowIso) as Array<{
+  await runInTransaction(async (client) => {
+    const overdue = await queryAll<{
       id: number;
       reference_code: string;
-      amount_micro: number;
+      amount_micro: string;
       network: string;
-      user_id: number;
-    }>;
-
-    const updateStmt = db.prepare(`
-      UPDATE deposits
-      SET status = 'requires_attention',
-          overdue_notified_at = COALESCE(overdue_notified_at, ?),
-          updated_at = ?
-      WHERE id = ? AND status IN ('pending_review', 'under_verification')
-    `);
-
-    const notifStmt = db.prepare(`
-      INSERT INTO admin_notifications (type, title, message, entity_type, entity_id)
-      VALUES ('deposit_overdue', ?, ?, 'deposit', ?)
-    `);
+    }>(
+      `SELECT id, reference_code, amount_micro::text AS amount_micro, network
+       FROM deposits
+       WHERE status IN ('pending_review', 'under_verification')
+         AND review_deadline_at <= $1`,
+      [ts],
+      client,
+    );
 
     for (const dep of overdue) {
-      const res = updateStmt.run(nowIso, nowIso, dep.id);
-      if (res.changes === 1) {
+      const res = await execute(
+        `UPDATE deposits
+         SET status = 'requires_attention',
+             overdue_notified_at = COALESCE(overdue_notified_at, $1),
+             updated_at = $1
+         WHERE id = $2 AND status IN ('pending_review', 'under_verification')`,
+        [ts, dep.id],
+        client,
+      );
+      if (res.rowCount === 1) {
         updatedCount += 1;
-        notifStmt.run(
-          'Overdue Deposit Requires Attention',
-          `Deposit ${dep.reference_code} (${formatUsdt(dep.amount_micro)} USDT via ${dep.network}) exceeded the 2-hour review window.`,
-          dep.id,
+        await execute(
+          `INSERT INTO admin_notifications (type, title, message, entity_type, entity_id, created_at)
+           VALUES ('deposit_overdue', $1, $2, 'deposit', $3, $4)`,
+          [
+            'Overdue Deposit Requires Attention',
+            `Deposit ${dep.reference_code} (${formatUsdt(BigInt(dep.amount_micro))} USDT via ${dep.network}) exceeded the 2-hour review window.`,
+            dep.id,
+            ts,
+          ],
+          client,
         );
       }
     }
 
-    const overdueInr = db.prepare(`
-      SELECT id, reference_code, amount_inr_paise, method
-      FROM inr_deposits
-      WHERE status IN ('pending_review', 'under_verification')
-        AND review_deadline_at <= ?
-    `).all(nowIso) as Array<{
+    const overdueInr = await queryAll<{
       id: number;
       reference_code: string;
-      amount_inr_paise: number;
       method: string;
-    }>;
-
-    const updateInrStmt = db.prepare(`
-      UPDATE inr_deposits
-      SET status = 'requires_attention',
-          overdue_notified_at = COALESCE(overdue_notified_at, ?),
-          updated_at = ?
-      WHERE id = ? AND status IN ('pending_review', 'under_verification')
-    `);
-
-    const notifInrStmt = db.prepare(`
-      INSERT INTO admin_notifications (type, title, message, entity_type, entity_id)
-      VALUES ('inr_deposit_overdue', ?, ?, 'inr_deposit', ?)
-    `);
+    }>(
+      `SELECT id, reference_code, method
+       FROM inr_deposits
+       WHERE status IN ('pending_review', 'under_verification')
+         AND review_deadline_at <= $1`,
+      [ts],
+      client,
+    );
 
     for (const dep of overdueInr) {
-      const res = updateInrStmt.run(nowIso, nowIso, dep.id);
-      if (res.changes === 1) {
+      const res = await execute(
+        `UPDATE inr_deposits
+         SET status = 'requires_attention',
+             overdue_notified_at = COALESCE(overdue_notified_at, $1),
+             updated_at = $1
+         WHERE id = $2 AND status IN ('pending_review', 'under_verification')`,
+        [ts, dep.id],
+        client,
+      );
+      if (res.rowCount === 1) {
         updatedCount += 1;
-        notifInrStmt.run(
-          'Overdue INR Deposit Requires Attention',
-          `INR deposit ${dep.reference_code} (${dep.method}) exceeded the 2-hour review window.`,
-          dep.id,
+        await execute(
+          `INSERT INTO admin_notifications (type, title, message, entity_type, entity_id, created_at)
+           VALUES ('inr_deposit_overdue', $1, $2, 'inr_deposit', $3, $4)`,
+          [
+            'Overdue INR Deposit Requires Attention',
+            `INR deposit ${dep.reference_code} (${dep.method}) exceeded the 2-hour review window.`,
+            dep.id,
+            ts,
+          ],
+          client,
         );
       }
     }
@@ -95,15 +93,11 @@ export function scanOverdueDeposits(): number {
 let timerHandle: NodeJS.Timeout | null = null;
 
 export function startBackgroundJobs(): void {
-  scanOverdueDeposits();
-  purgeExpiredSessions();
+  void scanOverdueDeposits().catch((err) => console.error('[scheduler]', err instanceof Error ? err.message : err));
+  void purgeExpiredSessions().catch((err) => console.error('[scheduler]', err instanceof Error ? err.message : err));
   timerHandle = setInterval(() => {
-    try {
-      scanOverdueDeposits();
-      purgeExpiredSessions();
-    } catch (err) {
-      console.error('[scheduler] error during background check:', err instanceof Error ? err.message : err);
-    }
+    void scanOverdueDeposits().catch((err) => console.error('[scheduler]', err instanceof Error ? err.message : err));
+    void purgeExpiredSessions().catch((err) => console.error('[scheduler]', err instanceof Error ? err.message : err));
   }, 30_000);
   timerHandle.unref?.();
 }
