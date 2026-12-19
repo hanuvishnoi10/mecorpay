@@ -538,17 +538,29 @@ function seedGiftCards(): void {
 }
 
 export function seedInitialAdminIfConfigured(): void {
-  const email = process.env.ADMIN_EMAIL?.trim();
-  const password = process.env.ADMIN_PASSWORD;
-  const name = process.env.ADMIN_NAME?.trim() || 'Super Admin';
-  if (!email || !password) return;
+  const candidates: Array<{ email?: string; password?: string; name?: string }> = [
+    {
+      email: process.env.ADMIN_EMAIL?.trim(),
+      password: process.env.ADMIN_PASSWORD,
+      name: process.env.ADMIN_NAME?.trim() || 'Super Admin',
+    },
+    {
+      email: process.env.ADMIN_2_EMAIL?.trim(),
+      password: process.env.ADMIN_2_PASSWORD,
+      name: process.env.ADMIN_2_NAME?.trim() || 'Admin',
+    },
+  ];
 
-  const existing = db.prepare('SELECT id FROM admin_users WHERE email = ?').get(email) as { id: number } | undefined;
-  if (!existing) {
-    db.prepare(`
-      INSERT INTO admin_users (email, full_name, password_hash, role, status)
-      VALUES (?, ?, ?, 'super_admin', 'active')
-    `).run(email.toLowerCase(), name, hashPassword(password));
+  for (const c of candidates) {
+    if (!c.email || !c.password) continue;
+    const normalized = c.email.toLowerCase();
+    const existing = db.prepare('SELECT id FROM admin_users WHERE email = ?').get(normalized) as { id: number } | undefined;
+    if (!existing) {
+      db.prepare(`
+        INSERT INTO admin_users (email, full_name, password_hash, role, status)
+        VALUES (?, ?, ?, 'super_admin', 'active')
+      `).run(normalized, c.name || 'Admin', hashPassword(c.password));
+    }
   }
 }
 
