@@ -136,8 +136,8 @@ export const SupportPage: React.FC = () => {
           <div>
             <h1 className="text-sm font-bold leading-tight">Live Support</h1>
             <p className="text-[11px] text-blue-100 mt-0.5">
-              {ticket?.status === 'active' && ticket.assignedAdminName
-                ? `Connected with ${ticket.assignedAdminName}`
+              {ticket?.status === 'active'
+                ? 'Connected with Support Agent'
                 : ticket?.status === 'waiting'
                   ? 'Waiting for an agent to accept your request…'
                   : 'Send a message to connect with our support team'}
@@ -188,7 +188,7 @@ export const SupportPage: React.FC = () => {
               return (
                 <div key={m.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}>
                   <div className="text-[10.5px] text-[#64748B] mb-0.5 px-1">
-                    {isUser ? 'You' : m.senderName} · {formatDateTime(m.createdAt)}
+                    {isUser ? 'You' : 'Support Agent'} · {formatDateTime(m.createdAt)}
                   </div>
                   <div
                     className={`max-w-[82%] px-3.5 py-2.5 rounded-md text-[13px] leading-relaxed whitespace-pre-wrap break-words border ${

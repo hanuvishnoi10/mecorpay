@@ -11,6 +11,8 @@ import { LoginPage } from './pages/auth/LoginPage';
 import { RegisterPage } from './pages/auth/RegisterPage';
 import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage';
 import { ResetPasswordPage } from './pages/auth/ResetPasswordPage';
+import { TermsPage } from './pages/legal/TermsPage';
+import { PrivacyPolicyPage } from './pages/legal/PrivacyPolicyPage';
 
 // User pages
 import { HomePage } from './pages/user/HomePage';
@@ -55,11 +57,13 @@ export const App: React.FC = () => (
     <ToastProvider>
       <AuthProvider>
         <Routes>
-          {/* Public User Auth Routes */}
+          {/* Public User Auth & Legal Routes */}
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route path="/terms" element={<TermsPage />} />
+          <Route path="/privacy" element={<PrivacyPolicyPage />} />
 
           {/* Protected User Routes */}
           <Route path="/" element={<RequireUser><HomePage /></RequireUser>} />

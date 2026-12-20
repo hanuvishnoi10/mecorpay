@@ -143,7 +143,15 @@ export const UserLayout: React.FC<{ children: React.ReactNode; fullBleed?: boole
       {/* Classic Footer */}
       <footer className="hidden md:block bg-white border-t border-[#D9DFE6] py-4 text-center text-xs text-[#64748B]">
         <div className="max-w-6xl mx-auto px-6 flex flex-wrap items-center justify-between gap-2">
-          <span>© {new Date().getFullYear()} MecorPay. All rights reserved.</span>
+          <span className="inline-flex items-center gap-2.5">
+            <span>© {new Date().getFullYear()} MecorPay. All rights reserved.</span>
+            <Link to="/terms" className="text-[11px] text-[#64748B] hover:text-[#0F3D6E] underline underline-offset-2">
+              Terms &amp; Conditions
+            </Link>
+            <Link to="/privacy" className="text-[11px] text-[#64748B] hover:text-[#0F3D6E] underline underline-offset-2">
+              Privacy Policy
+            </Link>
+          </span>
           <div className="flex items-center gap-4">
             <Link to="/deposit" className="hover:text-[#0F3D6E]">Deposit USDT</Link>
             <Link to="/withdraw" className="hover:text-[#0F3D6E]">Withdraw</Link>

@@ -31,6 +31,15 @@ function formatTicket(t: Record<string, unknown>) {
   };
 }
 
+function formatTicketForUser(t: Record<string, unknown>) {
+  const isAssigned = Boolean(t.assigned_admin_id || t.assigned_admin_name || t.status === 'active');
+  return {
+    ...formatTicket(t),
+    assignedAdminId: null,
+    assignedAdminName: isAssigned ? 'Support Agent' : null,
+  };
+}
+
 function formatMessage(m: Record<string, unknown>) {
   return {
     id: Number(m.id),
@@ -40,6 +49,17 @@ function formatMessage(m: Record<string, unknown>) {
     body: String(m.body),
     createdAt: String(m.created_at),
   };
+}
+
+function formatMessageForUser(m: Record<string, unknown>) {
+  const base = formatMessage(m);
+  if (base.senderType === 'admin') {
+    return { ...base, senderName: 'Support Agent' };
+  }
+  if (base.senderType === 'system' && base.body.includes('has accepted your request and joined the chat.')) {
+    return { ...base, body: 'A support agent has accepted your request and joined the chat.' };
+  }
+  return base;
 }
 
 supportRouter.get('/current', async (req, res) => {
@@ -79,8 +99,8 @@ supportRouter.get('/current', async (req, res) => {
   }
 
   res.json({
-    ticket: formatTicket(ticket),
-    messages: messages.map(formatMessage),
+    ticket: formatTicketForUser(ticket),
+    messages: messages.map(formatMessageForUser),
   });
 });
 
@@ -176,8 +196,8 @@ supportRouter.post('/messages', async (req, res) => {
   });
 
   res.status(result.isNewTicket ? 201 : 200).json({
-    ticket: formatTicket(result.ticket),
-    messages: result.messages.map(formatMessage),
+    ticket: formatTicketForUser(result.ticket),
+    messages: result.messages.map(formatMessageForUser),
   });
 });
 
@@ -261,8 +281,8 @@ adminSupportRouter.get('/tickets/:id/messages', async (req, res) => {
   }
 
   res.json({
-    ticket: formatTicket(ticket),
-    messages: messages.map(formatMessage),
+    ticket: formatTicketForUser(ticket),
+    messages: messages.map(formatMessageForUser),
   });
 });
 
@@ -300,7 +320,7 @@ adminSupportRouter.post('/tickets/:id/accept', async (req, res) => {
         `INSERT INTO support_messages (ticket_id, sender_type, sender_id, sender_name, body, created_at)
          VALUES ($1, 'system', NULL, 'Support', $2, $3)
          RETURNING id, ticket_id, sender_type, sender_name, body, created_at`,
-        [id, `${req.admin!.full_name} has accepted your request and joined the chat.`, ts],
+        [id, 'A support agent has accepted your request and joined the chat.', ts],
         client,
       );
 
