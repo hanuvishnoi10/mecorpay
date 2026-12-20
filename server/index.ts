@@ -11,6 +11,7 @@ import { startBackgroundJobs, stopBackgroundJobs } from './scheduler.js';
 import { adminRouter } from './routes/admin.js';
 import { authRouter } from './routes/auth.js';
 import { depositsRouter } from './routes/deposits.js';
+import { adminSupportRouter, supportRouter } from './routes/support.js';
 import { walletRouter } from './routes/wallet.js';
 import { withdrawalsRouter } from './routes/withdrawals.js';
 
@@ -65,6 +66,8 @@ app.use('/api/auth', authRouter);
 app.use('/api/wallet', walletRouter);
 app.use('/api/deposits', depositsRouter);
 app.use('/api/withdrawals', withdrawalsRouter);
+app.use('/api/support', supportRouter);
+app.use('/api/admin/support', adminSupportRouter);
 app.use('/api/admin', adminRouter);
 
 app.use('/api', (_req, res) => {

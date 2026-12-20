@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   Gift,
+  Headphones,
   History,
   Lock,
 } from 'lucide-react';
@@ -151,6 +152,7 @@ export const ProfilePage: React.FC = () => {
           </span>
           <ChevronRight className="w-4 h-4 text-[#9CA3AF]" />
         </button>
+        <MenuRow to="/support" icon={<Headphones className="w-[18px] h-[18px]" />} label="Support" />
       </div>
 
       {/* Full-width Outlined Red Logout Button */}

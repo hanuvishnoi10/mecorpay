@@ -20,6 +20,7 @@ import { WithdrawPage } from './pages/user/WithdrawPage';
 import { GiftCardsPage } from './pages/user/GiftCardsPage';
 import { HistoryPage } from './pages/user/HistoryPage';
 import { ProfilePage } from './pages/user/ProfilePage';
+import { SupportPage } from './pages/user/SupportPage';
 
 // Admin pages (direct link access only: /admin/login)
 import { AdminLoginPage } from './pages/admin/AdminLoginPage';
@@ -28,6 +29,7 @@ import { AdminDepositsPage } from './pages/admin/AdminDepositsPage';
 import { AdminWithdrawalsPage } from './pages/admin/AdminWithdrawalsPage';
 import { AdminGiftCardsPage } from './pages/admin/AdminGiftCardsPage';
 import { AdminUsersPage } from './pages/admin/AdminUsersPage';
+import { AdminSupportPage } from './pages/admin/AdminSupportPage';
 import { AdminSettingsPage } from './pages/admin/AdminSettingsPage';
 import { AdminLogsPage } from './pages/admin/AdminLogsPage';
 
@@ -67,6 +69,7 @@ export const App: React.FC = () => (
           <Route path="/gift-cards" element={<RequireUser fullBleed><GiftCardsPage /></RequireUser>} />
           <Route path="/history" element={<RequireUser><HistoryPage /></RequireUser>} />
           <Route path="/profile" element={<RequireUser><ProfilePage /></RequireUser>} />
+          <Route path="/support" element={<RequireUser><SupportPage /></RequireUser>} />
 
           {/* Admin Console (accessible via direct URL only) */}
           <Route path="/admin/login" element={<AdminLoginPage />} />
@@ -75,6 +78,7 @@ export const App: React.FC = () => (
           <Route path="/admin/withdrawals" element={<RequireAdmin><AdminWithdrawalsPage /></RequireAdmin>} />
           <Route path="/admin/gift-cards" element={<RequireAdmin><AdminGiftCardsPage /></RequireAdmin>} />
           <Route path="/admin/users" element={<RequireAdmin><AdminUsersPage /></RequireAdmin>} />
+          <Route path="/admin/support" element={<RequireAdmin><AdminSupportPage /></RequireAdmin>} />
           <Route path="/admin/settings" element={<RequireAdmin><AdminSettingsPage /></RequireAdmin>} />
           <Route path="/admin/logs" element={<RequireAdmin><AdminLogsPage /></RequireAdmin>} />
 

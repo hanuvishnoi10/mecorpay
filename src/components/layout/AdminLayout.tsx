@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
   Settings,
   Users,
   X,
@@ -21,6 +22,7 @@ const ADMIN_NAV = [
   { to: '/admin/withdrawals', label: 'Withdrawals', icon: ArrowUpFromLine },
   { to: '/admin/gift-cards', label: 'Gift Cards & Stock', icon: Gift },
   { to: '/admin/users', label: 'Users', icon: Users },
+  { to: '/admin/support', label: 'Support Chat', icon: MessageSquare },
   { to: '/admin/settings', label: 'Platform Settings', icon: Settings },
   { to: '/admin/logs', label: 'Audit & Email Logs', icon: FileText },
 ];

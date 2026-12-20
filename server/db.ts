@@ -427,6 +427,35 @@ export async function initSchema(): Promise<void> {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_admin_notif_unread ON admin_notifications (is_read, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS support_tickets (
+      id SERIAL PRIMARY KEY,
+      reference_code TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'active', 'closed')),
+      assigned_admin_id INTEGER REFERENCES admin_users(id),
+      assigned_admin_name TEXT,
+      accepted_at TEXT,
+      closed_at TEXT,
+      last_message_at TEXT NOT NULL,
+      unread_for_admin INTEGER NOT NULL DEFAULT 0,
+      unread_for_user INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets (user_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets (status, last_message_at DESC);
+
+    CREATE TABLE IF NOT EXISTS support_messages (
+      id SERIAL PRIMARY KEY,
+      ticket_id INTEGER NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+      sender_type TEXT NOT NULL CHECK (sender_type IN ('user', 'admin', 'system')),
+      sender_id INTEGER,
+      sender_name TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_support_messages_ticket ON support_messages (ticket_id, id ASC);
   `);
 }
 

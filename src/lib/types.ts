@@ -231,3 +231,31 @@ export interface GiftCardCatalogItem {
   maxCustomInr: number;
   feeBps: number;
 }
+
+export interface SupportTicket {
+  id: number;
+  referenceCode: string;
+  userId: number;
+  userPublicId?: string;
+  userEmail?: string;
+  userName?: string;
+  status: 'waiting' | 'active' | 'closed';
+  assignedAdminId: number | null;
+  assignedAdminName: string | null;
+  acceptedAt: string | null;
+  closedAt: string | null;
+  lastMessageAt: string;
+  lastMessagePreview?: string;
+  unreadForAdmin: number;
+  unreadForUser: number;
+  createdAt: string;
+}
+
+export interface SupportMessage {
+  id: number;
+  ticketId: number;
+  senderType: 'user' | 'admin' | 'system';
+  senderName: string;
+  body: string;
+  createdAt: string;
+}
